@@ -4893,6 +4893,21 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_mul_mat_strided_b : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx);
+        ggml_tensor * b = out->src[1];
+        out->src[1] = ggml_view_4d(ctx, b, b->ne[0], b->ne[1], b->ne[2], b->ne[3], b->nb[0] * b->ne[0] * b->ne[2], b->nb[0] * b->ne[0], b->nb[3], 0);
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor *) override {
+        return "MUL_MAT_STRIDED_B";
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -9899,10 +9914,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 16, b, 50, 200, 64));
     }
 
+    for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K}) {
+        for (int m : {7, 17}) {
+            for (int n : {31, 64, 129, 512}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 768, {1, 1}, {1, 1}));
+                for (bool b : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 6, b, m, n, 768));
+                }
+            }
+        }
+    }
+
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 16, 10, false, 64, 17, 64));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q4_K, GGML_TYPE_F32, 16, 10, false, 64, 17, 256, 2));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
+
+    for (int n : {1, 2, 4, 5, 8, 9}) {
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 16, 6, b, 17, n, 768));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 256, 6, false, 4096, 5, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 160, 6, true, 2048, 4, 4096));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 160, 6, false, 4096, 4, 2048));
+
+    // DSpark grouped projections, including broadcast batches and the mat-vec boundary.
+    for (int n : {1, 2, 4, 5, 8, 9}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 17, n, 256, {2, 3}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat_strided_b(GGML_TYPE_Q8_0, GGML_TYPE_F32, 17, n, 256, {2, 3}, {2, 1}));
+    }
+    for (int n : {4, 5}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 4096, {8, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_strided_b(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 4096, {8, 1}, {1, 1}));
+    }
 
     // gpt-oss issue with Vulkan mmq_id
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 2, false, 2880, 32, 2880));
@@ -10493,6 +10538,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // dense-permuted K/V (model KV-cache layout, engages the f16 contiguize path at nb>=64)
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int kv : {257, 1024}) {
+            for (int n : {4, 5}) {
+                for (bool sinks : {false, true}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, n, true, sinks, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false));
+                }
+            }
+        }
+        for (int n : {1, 2, 8}) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, 256, n, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false));
+        }
+    }
+
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {8, 1}, 1024, 128, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(96, 96, 8, {4, 1}, 512, 80, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {8, 1}, 512, 75, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
@@ -10867,6 +10925,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // SHAPE_SWEEP_ONLY=1: return just the cases above, so the sweep does not drag the whole
     // perf suite (which contains far larger cases) along with it.
     if (getenv("SHAPE_SWEEP_ONLY")) { return test_cases; }
+
+    for (int kv : {256, 1024, 8192}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 5, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {64, 1}, kv, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
+    }
+
+    // DSpark grouped output projection.
+    for (int n : {1, 4, 5, 8}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 4096, {8, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_strided_b(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, n, 4096, {8, 1}, {1, 1}));
+    }
+
+    for (int n : {1, 4, 5}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 256, 6, false, 4096, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 160, 6, true, 2048, n, 4096));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 160, 6, false, 4096, n, 2048));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, false, 2048, 512, 4096));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K, GGML_TYPE_F32, 256, 6, true, 4096, 512, 2048));
 
     for (ggml_type type_a : { GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS }) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 6, false, 2048, 512, 4096));

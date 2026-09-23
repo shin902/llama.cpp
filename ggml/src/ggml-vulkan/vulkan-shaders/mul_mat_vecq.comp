@@ -25,6 +25,9 @@ uint a_offset, b_offset, d_offset;
 
 int32_t cache_b_qs[K_PER_ITER / 4];
 vec2 cache_b_ds;
+#if defined(DATA_A_Q2_K)
+int32_t cache_b_sum;
+#endif
 
 #include "mul_mat_vecq_funcs.glsl"
 
@@ -61,6 +64,13 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #else
 #error unimplemented
 #endif
+#endif
+
+#if defined(DATA_A_Q2_K)
+        cache_b_sum = dotPacked4x8EXT(0x01010101, cache_b_qs[0]) +
+                      dotPacked4x8EXT(0x01010101, cache_b_qs[1]) +
+                      dotPacked4x8EXT(0x01010101, cache_b_qs[2]) +
+                      dotPacked4x8EXT(0x01010101, cache_b_qs[3]);
 #endif
 
         uint ibi = first_row*p.ncols;

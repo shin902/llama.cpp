@@ -10522,17 +10522,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const uint64_t ne13 = src1->ne[3];
 
     const uint64_t ne20 = dst->ne[0];
-    const uint64_t ne21 = dst->ne[1];
     // const uint64_t ne22 = dst->ne[2];
     // const uint64_t ne23 = dst->ne[3];
 
     const uint64_t r2 = ne12 / ne02;
     const uint64_t r3 = ne13 / ne03;
 
-    // batch_n indicates that we need to compute a few vector results, and this assumes
-    // ne12 and ne13 are 1. It overloads the batch_strides to hold the row strides.
-    GGML_ASSERT(ne11 == 1 || ne12 * ne13 == 1);
-    bool batch_n = ne11 > 1;
+    GGML_ASSERT(ne11 <= mul_mat_vec_max_cols);
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
@@ -10668,10 +10664,10 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
-    uint32_t stride_batch_x = batch_n ? 0 : ne00*ne01;
-    uint32_t stride_batch_y = batch_n ? ne10 : (ne10*ne11);
-    uint32_t stride_batch_d = batch_n ? ne20 : (ne20*ne21);
+    // B/D strides address columns; the shader also applies the column count between batches.
+    uint32_t stride_batch_x = ne00*ne01;
+    uint32_t stride_batch_y = ne10;
+    uint32_t stride_batch_d = ne20;
 
     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
@@ -11045,9 +11041,11 @@ static void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, c
                src0->ne[1] <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
                src1->ne[2] <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
         ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
-    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
-    // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1)) &&
+    // Use batched mat-vec for small Q8_0 grouped projections on RDNA3 UMA.
+    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= mul_mat_vec_max_cols &&
+                (src1->ne[2] * src1->ne[3] == 1 ||
+                 (dst->ne[1] >= 4 && dst->ne[1] <= 5 && src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
+                  ctx->device->uma && ctx->device->architecture == vk_device_architecture::AMD_RDNA3)))) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
@@ -13263,13 +13261,20 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     // For coopmat2 FA, we always use the small size (which is still pretty large for gqa).
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k_type_eff, v_type_eff, f32acc);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+    // Split the query heads into tiles while keeping the full K/V head ratio.
+    const bool split_gqa = ctx->device->architecture == vk_device_architecture::AMD_RDNA3 && ctx->device->uma &&
+                           ctx->device->driver_id == vk::DriverId::eMesaRadv && tuning_params.path == FA_COOPMAT1 &&
+                           HSK == 512 && HSV == 512 && neq2 == 64 && nek2 == 1 && neq3 == 1 &&
+                           f32acc && nbq2 % (4 * sizeof(float)) == 0 && !gather_kv && !fa_compact.active && k->type == v->type &&
+                           ((N == 5 && k->type == GGML_TYPE_Q8_0) || (N == 4 && k->type == GGML_TYPE_Q4_0));
+    const uint32_t heads_per_wg = split_gqa ? max_gqa : qk_ratio;
 
-    if ((N <= 8 || gather_kv) && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    if ((N <= 8 || gather_kv) && heads_per_wg > 1 && heads_per_wg <= max_gqa && qk_ratio % heads_per_wg == 0 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
         // and change addressing calculations to index Q's dimension 2.
-        gqa_ratio = qk_ratio;
+        gqa_ratio = heads_per_wg;
         N = gqa_ratio;
         workgroups_y /= gqa_ratio;
     }
@@ -13392,9 +13397,10 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t Tr = CEIL_DIV(N, Br);
 
     // Try to use split_k when KV is large enough to be worth the overhead.
+    // Keep the original KV reduction order when splitting query-head groups.
     if (gather_kv) {
         // gathered per-token FA: one workgroup per (token, kv head), no split (split_kv carries the mask stride)
-    } else if (gqa_ratio > 1 && workgroups_x <= Br) {
+    } else if (gqa_ratio > 1 && workgroups_x <= Br && !split_gqa) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;

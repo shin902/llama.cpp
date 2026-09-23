@@ -204,6 +204,51 @@ void store_a_raw(const uint pos_a, const uint row, const uint col, const uint si
     buf_a[sidx + 2] = TO_BUF(FLOAT_TYPEV2(v1.xy));
     buf_a[sidx + 3] = TO_BUF(FLOAT_TYPEV2(v1.zw));
 }
+#elif defined(DATA_A_Q2_K)
+#define A_PREFETCH 1
+#define A_RAW_T uvec3
+uint a_lane_off(const uint row, const uint col) { return col * (p.stride_a / LOAD_VEC_A) + row; }
+void fetch_a(const uint pos_a, const uint row, const uint col, const uint lane_off, out A_RAW_T raw) {
+    const uint idx = pos_a + lane_off;
+    const uint ib = idx / 64;
+    const uint iqs = (idx % 64) * 2;
+    const uint qsi = (iqs / 64) * 16 + (iqs % 16);
+    raw.x = data_a_packed32[ib].qs[qsi / 2];
+    raw.y = packHalf2x16(vec2(data_a[ib].dm));
+    raw.z = data_a[ib].scales[iqs / 8];
+}
+void store_a_raw(const uint pos_a, const uint row, const uint col, const uint sidx, const A_RAW_T raw) {
+    const uint shift = ((pos_a + row) % 32) / 8 * 2;
+    const vec4 qs = vec4(unpack8((raw.x >> shift) & 0x03030303));
+    const vec2 dm = unpackHalf2x16(raw.y);
+    const vec4 v = dm.x * float(raw.z & 0xF) * qs - dm.y * float(raw.z >> 4);
+    buf_a[sidx]     = TO_BUF(FLOAT_TYPEV2(v.xy));
+    buf_a[sidx + 1] = TO_BUF(FLOAT_TYPEV2(v.zw));
+}
+#elif defined(DATA_A_IQ2_XXS)
+#define A_PREFETCH 1
+#define A_RAW_T uvec2
+uint a_lane_off(const uint row, const uint col) { return col * (p.stride_a / LOAD_VEC_A) + row; }
+void fetch_a(const uint pos_a, const uint row, const uint col, const uint lane_off, out A_RAW_T raw) {
+    const uint idx = pos_a + lane_off;
+    const uint ib = idx / 32;
+    const uint ib32 = (idx % 32) / 4;
+    raw.x = packHalf2x16(vec2(float(data_a[ib].d), 0.0)) | (uint(data_a[ib].qs[8 * ib32 + idx % 4]) << 16);
+    raw.y = pack32(u16vec2(data_a_packed16[ib].qs[4 * ib32 + 2], data_a_packed16[ib].qs[4 * ib32 + 3]));
+}
+void store_a_raw(const uint pos_a, const uint row, const uint col, const uint sidx, const A_RAW_T raw) {
+    const float d = unpackHalf2x16(raw.x).x;
+    const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + (raw.y >> 28)));
+    const uint sign7 = bitfieldExtract(raw.y, 7 * int((pos_a + row) % 4), 7);
+    const uint sign = sign7 | (bitCount(sign7) << 7);
+    const uvec2 grid = iq2xxs_grid[raw.x >> 16];
+    const vec4 grid0 = vec4(unpack8(grid.x));
+    const vec4 grid1 = vec4(unpack8(grid.y));
+    buf_a[sidx]     = TO_BUF(db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x, (sign &   2) != 0 ? -grid0.y : grid0.y));
+    buf_a[sidx + 1] = TO_BUF(db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z, (sign &   8) != 0 ? -grid0.w : grid0.w));
+    buf_a[sidx + 2] = TO_BUF(db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x, (sign &  32) != 0 ? -grid1.y : grid1.y));
+    buf_a[sidx + 3] = TO_BUF(db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z, (sign & 128) != 0 ? -grid1.w : grid1.w));
+}
 #endif
 
 void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
@@ -380,24 +425,9 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             store_a(col, k_pair,     d * (FLOAT_TYPEV2(bits & 3u, (bits >> 2u) & 3u) - FLOAT_TYPEV2(1.0f)));
             store_a(col, k_pair + 1, d * (FLOAT_TYPEV2((bits >> 4u) & 3u, bits >> 6u) - FLOAT_TYPEV2(1.0f)));
 #elif defined(DATA_A_Q2_K)
-            const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
-
-            const uint ib = idx / 64;                          // 4 values per idx
-            const uint iqs = (idx % 64) * 2;                   // 0,2,4..126
-
-            const uint qsi = (iqs / 64) * 16 + (iqs % 16);     // 0..15
-            const uint scalesi = iqs / 8;                      // 0..15
-            const uint qsshift = ((iqs % 64) / 16) * 2;        // 0,2,4,6
-
-            const vec4 qs = vec4(unpack8((data_a_packed32[ib].qs[qsi / 2] >> qsshift) & 0x03030303));
-            const uint scales = data_a[ib].scales[scalesi];
-            const vec2 dm = vec2(data_a[ib].dm);
-
-            const vec4 v = dm.x * float(scales & 0xF) * qs - dm.y * float(scales >> 4);
-
-            const uint k_pair = row * LOAD_VEC_A / 2;
-            store_a(col, k_pair,     FLOAT_TYPEV2(v.xy));
-            store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
+            A_RAW_T raw;
+            fetch_a(pos_a, row, col, a_lane_off(row, col), raw);
+            store_a_raw(pos_a, row, col, a_shmem_index(col, row * LOAD_VEC_A / 2), raw);
 #elif defined(DATA_A_TQ2_0)
             const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
 
@@ -603,36 +633,9 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
                                                        dl * (bitfieldExtract(grid, 4 * k + 2, 2) + delta)));
             }
 #elif defined(DATA_A_IQ2_XXS)
-            const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
-
-            const uint ib = idx / 32;                 // 8 values per idx
-            const uint ib32 = (idx % 32) / 4;         // 0..7
-            const uint ib8 = idx % 4;
-
-            const float d = float(data_a[ib].d);
-            const uint qs = data_a[ib].qs[8 * ib32 + ib8];
-            const uint signs = pack32(u8vec4(
-                data_a[ib].qs[8*ib32 + 4],
-                data_a[ib].qs[8*ib32 + 5],
-                data_a[ib].qs[8*ib32 + 6],
-                data_a[ib].qs[8*ib32 + 7]
-            ));
-            const FLOAT_TYPE db = FLOAT_TYPE(d * 0.25 * (0.5 + (signs >> 28)));
-            const uint32_t sign7 = bitfieldExtract(signs, 7 * int(ib8), 7);
-            const uint sign = sign7 | (bitCount(sign7) << 7);
-            const uvec2 grid = iq2xxs_grid[qs];
-            const vec4 grid0 = vec4(unpack8(grid.x));
-            const vec4 grid1 = vec4(unpack8(grid.y));
-
-            const uint k_pair = row * LOAD_VEC_A / 2;
-            store_a(col, k_pair,     db * FLOAT_TYPEV2((sign &   1) != 0 ? -grid0.x : grid0.x,
-                                                        (sign &   2) != 0 ? -grid0.y : grid0.y));
-            store_a(col, k_pair + 1, db * FLOAT_TYPEV2((sign &   4) != 0 ? -grid0.z : grid0.z,
-                                                        (sign &   8) != 0 ? -grid0.w : grid0.w));
-            store_a(col, k_pair + 2, db * FLOAT_TYPEV2((sign &  16) != 0 ? -grid1.x : grid1.x,
-                                                        (sign &  32) != 0 ? -grid1.y : grid1.y));
-            store_a(col, k_pair + 3, db * FLOAT_TYPEV2((sign &  64) != 0 ? -grid1.z : grid1.z,
-                                                        (sign & 128) != 0 ? -grid1.w : grid1.w));
+            A_RAW_T raw;
+            fetch_a(pos_a, row, col, a_lane_off(row, col), raw);
+            store_a_raw(pos_a, row, col, a_shmem_index(col, row * LOAD_VEC_A / 2), raw);
 #elif defined(DATA_A_IQ2_XS)
             const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
 
