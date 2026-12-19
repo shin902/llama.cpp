@@ -6,6 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : enable
 
@@ -36,6 +37,9 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #endif
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
+#endif
+#if defined(DATA_A_Q4_K)
+layout (binding = 0) readonly buffer A_U32 {uint32_t data_a_u32[];};
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
@@ -192,6 +196,10 @@ void main() {
     const uint blocks_n = (p.N + BN - 1) / BN;
 #if defined(DATA_A_IQ4_XS)
     const uint a_panel_bytes = (BM * p.K) / 2 + (BM * p.K) / 32;
+#elif defined(DATA_A_Q4_K)
+    const uint a_panel_bytes = (BM * p.K) * 9u / 16u;
+#elif defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_IQ4_NL) || defined(DATA_A_MXFP4)
+    const uint a_panel_bytes = (BM * p.K) / 2u + (BM * p.K) / 16u;
 #else
     const uint a_panel_bytes = BM * p.K + (BM * p.K) / 16;
 #endif
@@ -264,7 +272,11 @@ void main() {
     const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
     const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
 
+#if defined(DATA_A_Q4_K)
+    block_a_prefetch pre_a[A_LOADS];
+#else
     block_a_prefetch pre_a[A_LOADS * BK_STEP];
+#endif
     block_b_prefetch pre_b[B_LOADS * BK_STEP];
 
     if (start_k < end_k) {
@@ -380,9 +392,10 @@ void main() {
 
                     const uint tile_idx = r * cms_per_col + c;
                     [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                        const float prev_m = fma(ma[e], bs[c], float(sums[tile_idx * CM_ELEMS + e]));
                         sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
-                            sums[tile_idx * CM_ELEMS + e], int(acc[e]),
-                            scale_a[e], nbias_a[e], scale_b[c], ma[e] * bs[c]);
+                            ACC_TYPE(prev_m), int(acc[e]),
+                            scale_a[e], nbias_a[e], scale_b[c], -0.0);
                     }
                 }
             }

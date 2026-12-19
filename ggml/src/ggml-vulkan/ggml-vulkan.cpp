@@ -2423,11 +2423,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return cm1_sg * (bm / wm) * (bn / wn);
         };
         const bool cm1_int_16x16 = cm1_sg == 32 && itm == 16 && itn == 16 && itk == 16;
+        const uint32_t cm1_m_bm = cm1_int_16x16 ? 128u : 64u;
+        const uint32_t cm1_m_wm = cm1_int_16x16 ? 16u : std::min(cm1_sg, 64u);
         const uint32_t cm1_s_wm = cm1_int_16x16 ? 16u : std::min(cm1_sg, 32u);
         const uint32_t cm1_s_wn = cm1_int_16x16 ? 16u : 32u;
 
         l_warptile_mmq_cm1_int = { cm1_bs(128, 128, std::min(cm1_sg, 128u), 32), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
-        m_warptile_mmq_cm1_int = { cm1_bs( 64,  64, std::min(cm1_sg,  64u), 32),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        m_warptile_mmq_cm1_int = { cm1_bs(cm1_m_bm, 64, cm1_m_wm, 32), cm1_m_bm, 64, 32, cm1_m_wm, 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         s_warptile_mmq_cm1_int = { cm1_bs( 32,  32, cm1_s_wm, cm1_s_wn),          32,  32, 32, cm1_s_wm, cm1_s_wn,       2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
 
         l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128, std::min(cm1_sg, 64u), 32), 64, 128, 32, std::min(cm1_sg, 64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
@@ -3266,9 +3268,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         };
 
         std::vector<vk_tile_config> tc_mmq_cm1_int = {
-            {s_warptile_mmq_cm1_int, s_mmq_wg_denoms, s_align},
-            {m_warptile_mmq_cm1_int, m_mmq_wg_denoms, m_align},
-            {l_warptile_mmq_cm1_int, l_mmq_wg_denoms, l_align},
+            {s_warptile_mmq_cm1_int, {s_warptile_mmq_cm1_int[1], s_warptile_mmq_cm1_int[2], 1}, s_align},
+            {m_warptile_mmq_cm1_int, {m_warptile_mmq_cm1_int[1], m_warptile_mmq_cm1_int[2], 1}, m_align},
+            {l_warptile_mmq_cm1_int, {l_warptile_mmq_cm1_int[1], l_warptile_mmq_cm1_int[2], 1}, l_align},
         };
         std::vector<vk_tile_config> tc_mmq_cm1_int_k = {
             {s_warptile_mmq_cm1_int_k, s_mmq_cm1_wg_denoms_k, s_align},
