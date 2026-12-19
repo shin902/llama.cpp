@@ -2419,17 +2419,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         m_warptile_mmq_int = { 128,              64,  64, 32, mm_warp_8,     32, 2, 2, 2, 1, mm_warp_8 };
         s_warptile_mmq_int = { subgroup_size_32, 32,  32, 32, s_warptile_wm_8, 32, 2, 2, 1, 1, subgroup_size_8 };
 
-        const auto cm1_bs = [cm1_sg](uint32_t bm, uint32_t bn) {
-            return cm1_sg * (bm / std::min(cm1_sg, bm)) * (bn / 32);
+        const auto cm1_bs = [cm1_sg](uint32_t bm, uint32_t bn, uint32_t wm, uint32_t wn) {
+            return cm1_sg * (bm / wm) * (bn / wn);
         };
+        const bool cm1_int_16x16 = cm1_sg == 32 && itm == 16 && itn == 16 && itk == 16;
+        const uint32_t cm1_s_wm = cm1_int_16x16 ? 16u : std::min(cm1_sg, 32u);
+        const uint32_t cm1_s_wn = cm1_int_16x16 ? 16u : 32u;
 
-        l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
-        m_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
-        s_warptile_mmq_cm1_int = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        l_warptile_mmq_cm1_int = { cm1_bs(128, 128, std::min(cm1_sg, 128u), 32), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        m_warptile_mmq_cm1_int = { cm1_bs( 64,  64, std::min(cm1_sg,  64u), 32),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        s_warptile_mmq_cm1_int = { cm1_bs( 32,  32, cm1_s_wm, cm1_s_wn),          32,  32, 32, cm1_s_wm, cm1_s_wn,       2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
 
-        l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128),  64, 128, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
-        m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
-        s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        l_warptile_mmq_cm1_int_k = { cm1_bs( 64, 128, std::min(cm1_sg, 64u), 32), 64, 128, 32, std::min(cm1_sg, 64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        m_warptile_mmq_cm1_int_k = { cm1_bs( 64,  64, std::min(cm1_sg, 64u), 32), 64,  64, 32, std::min(cm1_sg, 64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        s_warptile_mmq_cm1_int_k = { cm1_bs( 32,  32, cm1_s_wm, cm1_s_wn),        32,  32, 32, cm1_s_wm, cm1_s_wn,       2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
 
         l_mmq_cm1_wg_denoms_k = { l_warptile_mmq_cm1_int_k[1], l_warptile_mmq_cm1_int_k[2], 1 };
         m_mmq_cm1_wg_denoms_k = { m_warptile_mmq_cm1_int_k[1], m_warptile_mmq_cm1_int_k[2], 1 };
@@ -3012,6 +3015,33 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         add_narrow_n_cm1_tile(configs, type, 16);
         add_narrow_n_cm1_tile(configs, type, 32);
     };
+    auto add_narrow_n_cm1_mmq_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bm, uint32_t bn, uint32_t wm, uint32_t wn) {
+        constexpr uint32_t bk = 32;
+        const uint32_t itm = device->coopmat_int_m, itn = device->coopmat_int_n, itk = device->coopmat_int_k;
+        if (cm1_sg != 32 || itm != 16 || itn != 16 || itk != 16) {
+            return;
+        }
+        if (bm % wm != 0 || bn % wn != 0 || wm % itm != 0 || wn % itn != 0) {
+            return;
+        }
+        const uint32_t subgroup_count = (bm / wm) * (bn / wn);
+        const uint32_t workgroup_size = subgroup_count * cm1_sg;
+        if (workgroup_size > device->properties.limits.maxComputeWorkGroupInvocations ||
+            workgroup_size > device->properties.limits.maxComputeWorkGroupSize[0]) {
+            return;
+        }
+        const std::vector<uint32_t> wt = { workgroup_size, bm, bn, bk, wm, wn, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        if (ggml_vk_matmul_cm1_int_shmem_support(device, wt, false, type)) {
+            configs.push_back({ wt, { bm, bn, 1 }, bk, bn });
+        }
+    };
+    auto add_narrow_n_cm1_mmq = [&](std::vector<vk_tile_config>& configs, ggml_type type, bool is_id) {
+        if (is_id || configs.empty()) {
+            return;
+        }
+        add_narrow_n_cm1_mmq_tile(configs, type, 128, 16, 16, 16);
+        add_narrow_n_cm1_mmq_tile(configs, type,  32, 32, 16, 16);
+    };
 
     std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
     std::vector<vk_tile_config> tc_mmq = {{s_warptile_mmq, s_mmq_wg_denoms, s_align}, {m_warptile_mmq, m_mmq_wg_denoms, m_align}, {l_warptile_mmq, l_mmq_wg_denoms, l_align}};
@@ -3232,6 +3262,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                   const std::string& name, size_t len, const char* data, uint32_t pc_size, uint32_t pc) {
             spec_fn_t identity = [](const std::vector<uint32_t>& wt, bool) { return wt; };
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
+            add_narrow_n_cm1_mmq(tc, key.type_a, key.mul_mat_id);
             if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, identity, false, false, 0, false, true);
         };
 
