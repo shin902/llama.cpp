@@ -36,6 +36,7 @@ layout (binding = 2) readonly buffer V_PACKED_BF16 { u16vec4 data[]; } v_packed_
 // Q4_1 and Q5_1 packed32 views: aliased to the same memory as the packed16
 // views, used by the MMQ K-side hot path for fast 4-uint loads.
 layout (binding = 1) readonly buffer K_PACKED_Q4_1_P32 { block_q4_1_packed32 data[]; } k_packed_q4_1_p32;
+layout (binding = 2) readonly buffer V_PACKED_Q4_1_P32 { block_q4_1_packed32 data[]; } v_packed_q4_1_p32;
 layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 data[]; } k_packed_q5_1_p32;
 
 // Per-quant decode bodies are expanded once for the K view set and once for
@@ -55,15 +56,11 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
 }
 
 #define FA_DEQUANT4_Q4_1(BUF) {                                                                   \
-    uint vui_lo = uint(BUF.data[a_offset + ib].qs[(iqs & 0xF) / 2 + 0]);                          \
-    uint vui_hi = uint(BUF.data[a_offset + ib].qs[(iqs & 0xF) / 2 + 1]);                          \
-    uint shift = (iqs & 0x10) >> 2;                                                               \
-    vui_lo >>= shift;                                                                             \
-    vui_hi >>= shift;                                                                             \
-    FLOAT_TYPEV4 nibbles = FLOAT_TYPEV4(vui_lo & 0xF, (vui_lo >> 8) & 0xF,                        \
-                                        vui_hi & 0xF, (vui_hi >> 8) & 0xF);                       \
-    return FLOAT_TYPE(BUF.data[a_offset + ib].d) * nibbles                                        \
-         + FLOAT_TYPE(BUF.data[a_offset + ib].m);                                                 \
+    const uint qsw = BUF.data[a_offset + ib].qs[(iqs & 0xF) / 4];                                 \
+    const uint shift = (iqs & 0x10) >> 2;                                                         \
+    const FLOAT_TYPEV4 nibbles = FLOAT_TYPEV4(unpack8((qsw >> shift) & 0x0F0F0F0Fu));             \
+    return fma(nibbles, FLOAT_TYPEV4(BUF.data[a_offset + ib].dm.x),                               \
+               FLOAT_TYPEV4(BUF.data[a_offset + ib].dm.y));                                       \
 }
 
 #define FA_DEQUANT4_Q5_0(BUF) {                                                                   \
@@ -123,7 +120,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
         switch (FaTypeK) {
             case GGML_TYPE_F32:  FA_DEQUANT4_F32 (k_packed_f32)
             case GGML_TYPE_Q4_0: FA_DEQUANT4_Q4_0(k_packed_q4_0)
-            case GGML_TYPE_Q4_1: FA_DEQUANT4_Q4_1(k_packed_q4_1)
+            case GGML_TYPE_Q4_1: FA_DEQUANT4_Q4_1(k_packed_q4_1_p32)
             case GGML_TYPE_Q5_0: FA_DEQUANT4_Q5_0(k_packed_q5_0)
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(k_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(k_packed_q8_0)
@@ -134,7 +131,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
         switch (FaTypeV) {
             case GGML_TYPE_F32:  FA_DEQUANT4_F32 (v_packed_f32)
             case GGML_TYPE_Q4_0: FA_DEQUANT4_Q4_0(v_packed_q4_0)
-            case GGML_TYPE_Q4_1: FA_DEQUANT4_Q4_1(v_packed_q4_1)
+            case GGML_TYPE_Q4_1: FA_DEQUANT4_Q4_1(v_packed_q4_1_p32)
             case GGML_TYPE_Q5_0: FA_DEQUANT4_Q5_0(v_packed_q5_0)
             case GGML_TYPE_Q5_1: FA_DEQUANT4_Q5_1(v_packed_q5_1)
             case GGML_TYPE_Q8_0: FA_DEQUANT4_Q8_0(v_packed_q8_0)
