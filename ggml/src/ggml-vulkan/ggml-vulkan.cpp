@@ -3040,7 +3040,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return;
         }
         add_narrow_n_cm1_mmq_tile(configs, type, 128, 16, 16, 16);
-        add_narrow_n_cm1_mmq_tile(configs, type,  32, 32, 16, 16);
     };
 
     std::vector<vk_tile_config> tc_mm = {{s_warptile, s_wg_denoms, s_align}, {m_warptile, m_wg_denoms, m_align}, {l_warptile, l_wg_denoms, l_align}};
